@@ -50,6 +50,8 @@ jobs:
           repository: herbrine8403/Amethyst-iOS-MyRemastered
           ref: main
           path: src
+          submodules: recursive
+          fetch-depth: 1
 
       - name: Checkout patch repo
         uses: actions/checkout@v4
