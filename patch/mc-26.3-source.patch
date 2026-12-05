@@ -1,0 +1,226 @@
+diff --git a/Makefile b/Makefile
+index 28d2875e..46f6a67d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1111,6 +1111,19 @@ payload: native dep_mg dep_shader_shims dep_openal_shim dep_angle_freeze dep_sdl
+ 	cp -R $(SOURCEDIR)/Natives/resources/en.lproj/LaunchScreen.storyboardc $(WORKINGDIR)/AngelAuraAmethyst.app/Base.lproj/ || exit 1
+ 	cp -R $(SOURCEDIR)/Natives/resources/* $(WORKINGDIR)/AngelAuraAmethyst.app/ || exit 1
+ 	cp $(WORKINGDIR)/*.dylib $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/ || exit 1
++	# ★ [JNA-IOS] JNA 5.13 的 boot 路径查找顺序是:libjnidispatch.jnilib →
++	#   libjnidispatch.dylib(仅 Platform.isMac() 为真时)→ JAR 解包。
++	#   iOS 上 JAR 解包出来的 tmp 文件没有签名,dload 必报 code signature invalid。
++	#   这里给包内已签名的 iOS 版 libjnidispatch 再提供一份 .jnilib 同名副本并重签,
++	#   让首选查找直接命中,不再依赖 Platform.isMac() 的平台判定。
++	if [ -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libjnidispatch.dylib" ]; then \
++		cp $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libjnidispatch.dylib $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libjnidispatch.jnilib || exit 1; \
++		ldid -S $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libjnidispatch.jnilib || exit 1; \
++		ldid -S $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libjnidispatch.dylib || exit 1; \
++		echo '[JNA-IOS] libjnidispatch.jnilib/index.dylib ready'; \
++	else \
++		echo '[JNA-IOS] WARNING: Frameworks/libjnidispatch.dylib missing'; \
++	fi
+ 	# spirv-cross 软链接（防御性兜底）：若 MobileGlues 构建产出 libspirv-cross-c-shared.0.dylib，
+ 	# 创建 libspirv-cross.dylib 软链接，兼容按 macOS 默认名加载的 native 代码。
+ 	if [ -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross-c-shared.0.dylib" ] && [ ! -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross.dylib" ]; then \
+diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
+index c1fe6787..ebd93e40 100644
+--- a/Natives/JavaLauncher.m
++++ b/Natives/JavaLauncher.m
+@@ -1220,6 +1220,50 @@ static void ame99_installAppKitMenuStubs(void) {
+           "(iOS has no AppKit; MC 26.3 MacosUtil menu walk no-ops, numberOfItems=0)");
+ }
+ 
++// ★ [FORGE-EARLY-WINDOW] 见 launchJVM 内的调用点注释:Forge 早期窗口在副线程接管 GL,
++//   与主线程的 EGL 上下文相冲(EGL_BAD_ACCESS 0x3002 → glGetString 全 NULL → 崩溃)。
++//   这里把 Forge 的 earlyWindowControl 关掉,让早期窗口不碰 GL。
++static void ame_disableForgeEarlyWindowGL(NSString *gameDir) {
++    if (gameDir.length == 0) return;
++
++    NSFileManager *fm = NSFileManager.defaultManager;
++    BOOL isForge = [fm fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/minecraftforge"]]
++                || [fm fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/neoforged"]];
++    if (!isForge) return;
++
++    NSString *cfgDir = [gameDir stringByAppendingPathComponent:@"config"];
++    [fm createDirectoryAtPath:cfgDir withIntermediateDirectories:YES attributes:nil error:nil];
++    NSString *fmlPath = [cfgDir stringByAppendingPathComponent:@"fml.toml"];
++
++    NSString *text = [NSString stringWithContentsOfFile:fmlPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
++    NSMutableArray<NSString *> *lines = [[text componentsSeparatedByString:@"\n"] mutableCopy];
++    BOOL found = NO;
++    for (NSUInteger i = 0; i < lines.count; i++) {
++        NSString *trim = [lines[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++        // 只改真键,不碰注释行(#earlyWindowControl = true)
++        if ([trim hasPrefix:@"earlyWindowControl"] && ![trim hasPrefix:@"#"]) {
++            if (![trim isEqualToString:@"earlyWindowControl = false"]) {
++                lines[i] = @"earlyWindowControl = false";
++                found = YES;
++            } else {
++                found = YES;
++            }
++        }
++    }
++    if (!found) {
++        if (![text hasSuffix:@"\n"]) [lines addObject:@""];
++        [lines addObject:@"earlyWindowControl = false"];
++    }
++    NSString *newText = [lines componentsJoinedByString:@"\n"];
++    if (![newText isEqualToString:text]) {
++        [newText writeToFile:fmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
++        NSLog(@"[FORGE-EARLY-WINDOW] 已写入 config/fml.toml: earlyWindowControl = false "
++              @"(Forge 早期窗口不再在副线程接管 GL,避免 eglMakeCurrent 0x3002 → glGetString NULL 崩溃)");
++    } else {
++        NSLog(@"[FORGE-EARLY-WINDOW] config/fml.toml 已是 earlyWindowControl = false");
++    }
++}
++
+ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int minVersion) {
+     NSLog(@"[JavaLauncher] Beginning JVM launch");
+     // ★ [LAUNCH-PROGRESS] 阶段1/8：准备环境(默认环境/自定义环境变量/崩溃捕获武装…)
+@@ -1423,8 +1467,18 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+         //   置为 SIG_IGN ⇒ 开启时必须立刻换回容错 handler,否则后续 dlopen 里的 SIGBUS
+         //   会变成静默无限活锁(卡在 dlopen(libjli))。
+         ame_installTolerantSigbusHandlerIfBypassEnabled();
++    } else if (ame_dyldBypassRequested()) {
++        // ★ [MC-26.3] TXM/镜像 JIT 路径过去直接跳过旁路:它假设「免签环境不需要补丁」,
++        //   但真实场景是 bundle 里 Frameworks/*.dylib(如 JNA 的 libjnidispatch、
++        //   MoltenVK)并未被签名工具覆盖 ⇒ 一律 dlopen 报 code signature invalid。
++        //   MC 26.3 因此在 Initializing game 崩于 jna Native.<clinit>。
++        //   用户在「Java 调整 → 绕过 dyld 库校验」显式开启时,这条路径也照装旁路。
++        NSLog(@"[DyldLVBypass] TXM/mirrored path: honouring java.dyld_bypass=ON");
++        init_bypassDyldLibValidation();
++        ame_installTolerantSigbusHandlerIfBypassEnabled();
+     } else {
+-        NSLog(@"[DyldLVBypass] Hook disabled! Loading unsigned dylib will cause code signature error.");
++        NSLog(@"[DyldLVBypass] Hook disabled! Loading unsigned dylib will cause code signature error. "
++              "若是 MC 26.3 卡在 Initializing game,请到「Java 调整」打开「绕过 dyld 库校验」");
+     }
+ 
+     // 加载 MobileGlues 配置（仅当用户手动选择 MobileGlues 渲染器时生效）
+@@ -1721,6 +1775,16 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+         // 不再在此处对 minVersion 做任何强制提升或钳制。
+     }
+ 
++    // ★ [FORGE-EARLY-WINDOW] Forge/NeoForge 的早期窗口(EarlyDisplay)在**独立线程**
++    //   里跑 GL:它调 glfwMakeContextCurrent 时,主线程已经把同一个 EGL 上下文
++    //   current,eglMakeCurrent 只能返回 EGL_BAD_ACCESS(0x3002)。之后该线程所有
++    //   glGetString 都是 NULL —— 日志表现为
++    //     "Requested GL version 4.6 got version 0.0" + "eglMakeCurrent ... 0x3002",
++    //   紧接着渲染器把 NULL 交给 strlen/比较 → SIGSEGV(所有渲染器都踩,和渲染器无关)。
++    //   处理办法是在启动前把 Forge 的 earlyWindowControl 置 false:早期窗口不再接管
++    //   GL,MC 依旧在主线程正常建上下文,等于直接绕开跨线程 GL 这条死路。
++    ame_disableForgeEarlyWindowGL(gameDir);
++
+     // 26.x 版本官方强制要求 Java 25（Mojang 自 26.x 起将 javaVersion.majorVersion 设为 25）。
+     // 不再钳制 Profile 的 javaVersion，26.x 必须使用 Java 25 启动。
+     // caciocavallo 三路切换（参照 FCL/ZalithLauncher2 二元思路，扩展为三路以兼容 Java 25）：
+@@ -1908,6 +1972,17 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+     // （MC 26.3+ 要求的 5.17.0 在 iOS 上会导致 native crash）。
+     // 保留 boot.library.path 以便未来内置 iOS arm64 版 libjnidispatch。
+     PUSH_MARGV_FORMAT(@"-Djna.boot.library.path=%@", frameworksPath);
++    // ★ [JNA-IOS] JNA 的 boot 路径查找只认三段之一:libjnidispatch.jnilib(首选)、
++    //   .dylib(仅 Platform.isMac() 为真时)、系统路径。iOS 上把 libjnidispatch 解包到
++    //   tmp 后 dlopen 必然 "code signature invalid"(未签名临时文件,iOS 不允许执行),
++    //   所以必须命中 app 包内那份已签名库。payload 侧已补 .jnilib 别名,这里同时:
++    //   * jna.nosys   —— 不依赖 System.loadLibrary 的系统搜索;
++    //   * jna.noclasspath —— 禁止回退到 JAR 解包(tmp 里的 .tmp 永远加载不了,
++    //     只会刷几十屏 dlopen 失败堆栈);命中失败时直接抛清晰的 "Unable to locate
++    //     JNA native support library",便于定位。
++    PUSH_MARGV_LITERAL("-Djna.nosys=true");
++    PUSH_MARGV_LITERAL("-Djna.noclasspath=true");
++    PUSH_MARGV_LITERAL("-Djna.nounpack=true");
+ 
+     // ============================================================================
+     // 帧率解锁第四层：JVM 系统属性
+@@ -2089,7 +2164,10 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+     }
+   
+     NSString *librariesPath = [NSString stringWithFormat:@"%@/libs", NSBundle.mainBundle.bundlePath];
+-    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=", librariesPath);
++    // [JNA-IOS] 把 Frameworks 目录作为 agent 参数传进去:premain 会据此设置
++    // jna.boot.library.path / jna.noclasspath 并打印 libjnidispatch 是否存在,
++    // 保证即使 -D 参数被后续参数重排覆盖,属性仍然生效。
++    PUSH_MARGV_FORMAT(@"-javaagent:%@/patchjna_agent.jar=%@", librariesPath, frameworksPath);
+     // [Metallum agent] 原生 Metal 后端（26.2 / 26.3）：
+     //   * jar 由 JavaApp/libs/others/ 随包落在 app/libs/（见根 Makefile 的 payload 目标），
+     //     agent 自带 metallum 类集与 natives/ios（libmetallum.dylib、libspvc.dylib），
+@@ -3057,6 +3135,11 @@ int launchHeadlessJVM(NSString *mainClass, NSArray<NSString *> *args, int minJav
+         //   旁路关闭(默认)时不装 handler,回到系统默认 SIGBUS 行为。
+         init_bypassDyldLibValidation();
+         ame_installTolerantSigbusHandlerIfBypassEnabled();
++    } else if (ame_dyldBypassRequested()) {
++        // ★ [MC-26.3] headless 安装期同样会加载 JNA/libffi,理由同 launchJVM。
++        NSLog(@"[DyldLVBypass] TXM/mirrored path (headless): honouring java.dyld_bypass=ON");
++        init_bypassDyldLibValidation();
++        ame_installTolerantSigbusHandlerIfBypassEnabled();
+     } else {
+         NSLog(@"[DyldLVBypass] Hook disabled! Loading unsigned dylib will cause code signature error.");
+     }
+diff --git a/Natives/PLPreferences.m b/Natives/PLPreferences.m
+index cbd595b1..41eee3cb 100644
+--- a/Natives/PLPreferences.m
++++ b/Natives/PLPreferences.m
+@@ -199,9 +199,14 @@ NSString *const PREF_MOD_MIRROR = @"general.mod_mirror";
+             // ★ [DYLD-SWITCH] dyld 库校验旁路总开关（设置页：Java 调整 → 绕过 dyld 库校验）。
+             // 键必须在此注册，否则 getter/setter 静默失败，设置页开关存不下来
+             // （日志 "could not find preference java.dyld_bypass"）。
+-            // 默认 @NO：真机 A/B 证实旁路会让启动器卡死在 dlopen(libjli)。
+-            // 来源 fork 分支 fix/dyld-bypass-default-off @ c26262a58b。
+-            @"dyld_bypass": @NO,
++            // 默认值改为「iOS 26 上 @YES，其余 @NO」——
++            // ★ [MC-26.3] iOS 26 + 镜像 JIT/TXM 机型上 Frameworks 里的
++            //   libjnidispatch.dylib / libMoltenVK.dylib 拿不到签名工具覆盖,
++            //   不装旁路就一律 dlopen 失败(MC 26.3 在 Initializing game 崩于
++            //   jna Native.<clinit>)。iOS 16/17 的 A/B 结论(dlopen(libjli) 活锁)
++            //   来自另一条 JIT 路径,不受此改动影响,那里仍保持 @NO。
++            // 关掉仍可通过 AMETHYST_DYLD_BYPASS=0 环境变量整体跳过。
++            @"dyld_bypass": @(((DeviceGetJITFlags(NO) & JIT_FLAG_IS_IOS_26) != 0)),
+             @"auto_ram": @(!getEntitlementValue(@"com.apple.private.memorystatus")),
+             @"allocated_memory": [NSNumber numberWithFloat:roundf((NSProcessInfo.processInfo.physicalMemory / 1048576) * 0.25)],
+             // profile 写入的强制 Java 版本，auto=根据游戏版本自动选择
+diff --git a/Natives/external/MobileGlues/src/main/cpp/gl/getter.cpp b/Natives/external/MobileGlues/src/main/cpp/gl/getter.cpp
+index 606e6266..78256d7e 100644
+--- a/Natives/external/MobileGlues/src/main/cpp/gl/getter.cpp
++++ b/Natives/external/MobileGlues/src/main/cpp/gl/getter.cpp
+@@ -282,8 +282,22 @@ std::string getBeforeThirdSpace(const std::string& str) {
+     return str.substr(0, endPos);
+ }
+ 
++// ★ [JNA-GPUNAME-NULL] glGetString 在「当前线程没有 current 上下文」时返回 NULL,
++//   而下面几处直接 std::string((char*)ptr) 会在 libc 的 strlen 里解引用空指针 ——
++//   iOS 上的表现就是 SIGSEGV at _platform_strlen, 栈顶落在 getGpuName/glGetString。
++//   Forge 的早期窗口(EarlyDisplay)在独立线程里查询 GL 信息时就是这种状态
++//   (eglMakeCurrent 返回 EGL_BAD_ACCESS 0x3002, 版本号取到 0.0),
++//   所有渲染器都会踩到, 因此这里统一做空值兜底, 绝不再把 NULL 交给 std::string。
++static std::string safeGLString(GLenum name) {
++    const GLubyte* s = GLES.glGetString(name);
++    if (s == nullptr) {
++        return std::string();
++    }
++    return std::string((const char*)s);
++}
++
+ std::string getGpuName() {
+-    std::string gpuName = std::string((char*)GLES.glGetString(GL_RENDERER));
++    std::string gpuName = safeGLString(GL_RENDERER);
+ 
+     if (gpuName.empty()) {
+         return "<unknown>";
+@@ -321,7 +335,7 @@ std::string getGpuName() {
+ }
+ 
+ void set_es_version() {
+-    std::string ESVersionStr = getBeforeThirdSpace(std::string((const char*)GLES.glGetString(GL_VERSION)));
++    std::string ESVersionStr = getBeforeThirdSpace(safeGLString(GL_VERSION));
+     int major, minor;
+ 
+     if (sscanf(ESVersionStr.c_str(), "OpenGL ES %d.%d", &major, &minor) == 2) {
+@@ -336,7 +350,7 @@ void set_es_version() {
+ }
+ 
+ std::string getGLESName() {
+-    return getBeforeThirdSpace(std::string((char*)GLES.glGetString(GL_VERSION)));
++    return getBeforeThirdSpace(safeGLString(GL_VERSION));
+ }
+ 
+ static std::string rendererString;

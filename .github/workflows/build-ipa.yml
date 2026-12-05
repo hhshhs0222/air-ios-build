@@ -1,0 +1,98 @@
+name: Build Air IPA (patch build)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Select Xcode (prefer 26+, fallback 15.4)
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          PICK=""
+          for app in $(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V -r); do PICK="$app"; break; done
+          if [ -z "$PICK" ]; then
+            for app in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V -r); do
+              v=$(basename "$app" | sed -E 's/Xcode_?([0-9]+).*/\1/')
+              if [ -n "$v" ] && [ "$v" -ge 26 ] 2>/dev/null; then PICK="$app"; break; fi
+            done
+          fi
+          if [ -n "$PICK" ]; then sudo xcode-select -s "$PICK/Contents/Developer"; else sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer; fi
+          xcodebuild -version || true
+          SDKPATH_REAL=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo '')
+          echo "SDKPATH=$SDKPATH_REAL" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+
+      - name: Fix Homebrew openssl link
+        run: |
+          sudo rm -f /opt/homebrew/bin/openssl || true
+          brew unlink openssl@1.1 || true
+          brew uninstall --ignore-dependencies openssl@1.1 || true
+          brew link --overwrite openssl@3 || true
+
+      - name: Install toolchain
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          brew install make || true
+          brew install --cask temurin@8 || true
+          brew install ldid || true
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: herbrine8403/Amethyst-iOS-MyRemastered
+          ref: main
+          path: src
+
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: Apply patch + bundled dylibs
+        run: |
+          set -e
+          cd src
+          git apply -v ../ci/patch/mc-26.3-source.patch
+          cp ../ci/patch/libMoltenVK.dylib ../ci/patch/libjnidispatch.dylib Natives/resources/Frameworks/
+          echo "== patch markers =="
+          grep -c "safeGLString" Natives/external/MobileGlues/src/main/cpp/gl/getter.cpp
+          grep -c "ame_disableForgeEarlyWindowGL" Natives/JavaLauncher.m
+          grep -c "jna.nounpack" Natives/JavaLauncher.m
+          ls -l Natives/resources/Frameworks/libjnidispatch.dylib Natives/resources/Frameworks/libMoltenVK.dylib
+
+      - name: Build iOS package
+        run: |
+          set -o pipefail
+          cd src
+          export PATH=/opt/homebrew/bin:$PATH
+          export SLIMMED=0
+          export BUILD_MOBILEGL=1
+          export IPHONEOS_DEPLOYMENT_TARGET=14.0
+          mkdir -p ci-logs
+          gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=2 2>&1 | tee ci-logs/ios-build.log
+          echo "== MobileGlues 是否从源码编译 =="
+          ls -l Natives/build/libMobileGL.dylib Natives/build/libMobileGL-gles.dylib 2>/dev/null || echo "(no built MobileGL dylib)"
+          ls -l Natives/resources/Frameworks/libmobileglues.dylib 2>/dev/null || true
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: src/ci-logs/ios-build.log
+          if-no-files-found: ignore
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: air-ios-unsigned-ipa
+          path: src/artifacts/*.ipa
+          if-no-files-found: error
