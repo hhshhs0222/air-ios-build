@@ -23,7 +23,7 @@ index 28d2875e..46f6a67d 100644
  	# 创建 libspirv-cross.dylib 软链接，兼容按 macOS 默认名加载的 native 代码。
  	if [ -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross-c-shared.0.dylib" ] && [ ! -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross.dylib" ]; then \
 diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
-index c1fe6787..04f77b42 100644
+index c1fe6787..4b98a6d9 100644
 --- a/Natives/JavaLauncher.m
 +++ b/Natives/JavaLauncher.m
 @@ -1220,6 +1220,50 @@ static void ame99_installAppKitMenuStubs(void) {
@@ -36,13 +36,13 @@ index c1fe6787..04f77b42 100644
 +static void ame_disableForgeEarlyWindowGL(NSString *gameDir) {
 +    if (gameDir.length == 0) return;
 +
-+    NSFileManager *fm = [NSFileManager defaultManager];
-+    BOOL isForge = [fm fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/minecraftforge"]]
-+                || [fm fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/neoforged"]];
++    NSFileManager *fman = [NSFileManager defaultManager];
++    BOOL isForge = [fman fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/minecraftforge"]]
++                || [fman fileExistsAtPath:[gameDir stringByAppendingPathComponent:@"libraries/net/neoforged"]];
 +    if (!isForge) return;
 +
 +    NSString *cfgDir = [gameDir stringByAppendingPathComponent:@"config"];
-+    [fm createDirectoryAtPath:cfgDir withIntermediateDirectories:YES attributes:nil error:nil];
++    [fman createDirectoryAtPath:cfgDir withIntermediateDirectories:YES attributes:nil error:nil];
 +    NSString *fmlPath = [cfgDir stringByAppendingPathComponent:@"fml.toml"];
 +
 +    NSString *text = [NSString stringWithContentsOfFile:fmlPath encoding:NSUTF8StringEncoding error:nil] ?: @"";
