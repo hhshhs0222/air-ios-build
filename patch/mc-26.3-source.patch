@@ -1,3 +1,33 @@
+diff --git a/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java b/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
+index 7743fe40..02aea20b 100644
+--- a/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
++++ b/JavaApp/src/launcher/net/kdt/pojavlaunch/Tools.java
+@@ -90,6 +90,25 @@ public final class Tools {
+ 
+         final String launchClassPath = generateLaunchClassPath(versionInfo);
+ 
++        // ★ [FORGE-LEGACY-CLASSPATH] Forge 1.20.x 的 cpw.mods.bootstraplauncher 只认
++        //   -DlegacyClassPath / legacyClassPath.file 这个系统属性来组建 modlauncher 的
++        //   模块层；缺失时它退回自己的视角，会把被我们 skip 掉的 org.lwjgl 当成不存在，
++        //   于是 "minecraft" 模块里根本没有 org.lwjgl.system.MemoryUtil，渲染线程第一
++        //   次 touch 就 NoClassDefFoundError → RenderSystem 初始化失败 → exit(1)。
++        //   这里在进入 BootstrapLauncher.main 之前，把「MC 全量库 + 版本化 lwjgl jar」
++        //   拼成完整 legacy classpath 显式交给它。
++        if (versionInfo.mainClass != null && versionInfo.mainClass.contains("bootstraplauncher")) {
++            StringBuilder legacyCp = new StringBuilder(launchClassPath);
++            for (String s : System.getProperty("java.class.path", "").split(":")) {
++                if (s.contains("/lwjgl-") || s.contains("\\lwjgl-")) {
++                    legacyCp.append(':').append(s);
++                }
++            }
++            System.setProperty("legacyClassPath", legacyCp.toString());
++            System.out.println("[FORGE-LEGACY-CLASSPATH] set legacyClassPath, entries="
++                    + legacyCp.toString().split(":").length);
++        }
++
+         System.out.println("Args init finished. Now starting game");
+ 
+         PojavClassLoader loader = (PojavClassLoader) ClassLoader.getSystemClassLoader();
 diff --git a/Makefile b/Makefile
 index 28d2875e..46f6a67d 100644
 --- a/Makefile
