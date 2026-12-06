@@ -23,7 +23,7 @@ index 28d2875e..46f6a67d 100644
  	# 创建 libspirv-cross.dylib 软链接，兼容按 macOS 默认名加载的 native 代码。
  	if [ -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross-c-shared.0.dylib" ] && [ ! -f "$(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/libspirv-cross.dylib" ]; then \
 diff --git a/Natives/JavaLauncher.m b/Natives/JavaLauncher.m
-index c1fe6787..4b98a6d9 100644
+index c1fe6787..30e6756a 100644
 --- a/Natives/JavaLauncher.m
 +++ b/Natives/JavaLauncher.m
 @@ -1220,6 +1220,50 @@ static void ame99_installAppKitMenuStubs(void) {
@@ -144,7 +144,33 @@ index c1fe6787..4b98a6d9 100644
      // [Metallum agent] 原生 Metal 后端（26.2 / 26.3）：
      //   * jar 由 JavaApp/libs/others/ 随包落在 app/libs/（见根 Makefile 的 payload 目标），
      //     agent 自带 metallum 类集与 natives/ios（libmetallum.dylib、libspvc.dylib），
-@@ -3057,6 +3135,11 @@ int launchHeadlessJVM(NSString *mainClass, NSArray<NSString *> *args, int minJav
+@@ -2487,7 +2565,24 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
+         showDialog(localize(@"Error", nil), [NSString stringWithFormat:@"LWJGL jar missing: lwjgl-%@/lwjgl.jar", lwjglVersion]);
+         return 1;
+     }
+-    NSString *lwjglJar = [NSString stringWithFormat:@"%@/*", lwjglDir];
++    // ★ [FORGE-CLASSPATH] 这里原来写的是 "<lwjglDir>/*" 通配符。
++    //   JVM 自己会展开通配符,但 System.getProperty("java.class.path") 里保留的是字面量
++    //   ".../lwjgl-333/*"。原版 MC 走父加载器没影响,可 Forge 的 BootstrapLauncher
++    //   是按 java.class.path 逐条 new File(path) 建模块层/classpath,看到 "*" 就当不存在
++    //   直接丢掉 → Forge 侧一个 org.lwjgl 类都没有,渲染线程第一次碰 MemoryUtil 就
++    //   NoClassDefFoundError → RenderSystem 初始化失败 → exit(1)(1.20.1 日志实锤)。
++    //   所以改成逐个列的 .jar 绝对路径,保证 Forge 也能拿到。
++    NSMutableArray<NSString *> *lwjglJarPaths = [NSMutableArray array];
++    for (NSString *lf in [fm contentsOfDirectoryAtPath:lwjglDir error:nil]) {
++        if ([lf hasSuffix:@".jar"]) {
++            [lwjglJarPaths addObject:[lwjglDir stringByAppendingPathComponent:lf]];
++        }
++    }
++    if (lwjglJarPaths.count == 0) {
++        lwjglJarPaths = [@[[lwjglDir stringByAppendingPathComponent:@"lwjgl.jar"]] mutableCopy];
++    }
++    NSLog(@"[JavaLauncher] LWJGL classpath entries: %@", lwjglJarPaths);
++    NSString *lwjglJar = [lwjglJarPaths componentsJoinedByString:@":"];
+ 
+     NSMutableString *classpathBuilder = [NSMutableString string];
+     NSArray *libFiles = [fm contentsOfDirectoryAtPath:librariesPath error:nil];
+@@ -3057,6 +3152,11 @@ int launchHeadlessJVM(NSString *mainClass, NSArray<NSString *> *args, int minJav
          //   旁路关闭(默认)时不装 handler,回到系统默认 SIGBUS 行为。
          init_bypassDyldLibValidation();
          ame_installTolerantSigbusHandlerIfBypassEnabled();
@@ -156,6 +182,25 @@ index c1fe6787..4b98a6d9 100644
      } else {
          NSLog(@"[DyldLVBypass] Hook disabled! Loading unsigned dylib will cause code signature error.");
      }
+@@ -3184,7 +3284,17 @@ int launchHeadlessJVM(NSString *mainClass, NSArray<NSString *> *args, int minJav
+     NSString *headlessLwjglVersion = ResolveLwjglVersion(
+         [PLProfiles resolveKeyForCurrentProfile:@"lwjglVersion"],
+         PLProfiles.current.selectedProfile[@"lastVersionId"]);
+-    [classpathBuilder appendFormat:@"%@/lwjgl-%@/*:", librariesPath, headlessLwjglVersion];
++    // 同上 [FORGE-CLASSPATH]：不要用通配符，逐个列 .jar 绝对路径
++    {
++        NSString *hlwDir = [NSString stringWithFormat:@"%@/lwjgl-%@", librariesPath, headlessLwjglVersion];
++        NSArray *hlwFiles = [fm contentsOfDirectoryAtPath:hlwDir error:nil];
++        for (NSString *hf in hlwFiles) {
++            if ([hf hasSuffix:@".jar"]) {
++                [classpathBuilder appendFormat:@"%@:", [hlwDir stringByAppendingPathComponent:hf]];
++            }
++        }
++    }
++
+     NSLog(@"[JavaLauncher] headless JVM using LWJGL %@", headlessLwjglVersion);
+     if (classpathBuilder.length > 0 && [classpathBuilder hasSuffix:@":"]) {
+         [classpathBuilder deleteCharactersInRange:NSMakeRange(classpathBuilder.length - 1, 1)];
 diff --git a/Natives/PLPreferences.m b/Natives/PLPreferences.m
 index cbd595b1..41eee3cb 100644
 --- a/Natives/PLPreferences.m
